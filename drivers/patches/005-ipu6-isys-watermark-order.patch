@@ -1,0 +1,19 @@
+--- a/ipu6-isys-queue.c
++++ b/ipu6-isys-queue.c
+@@ -639,14 +639,14 @@
+ 
+ 	mutex_lock(&stream->mutex);
+ 
+-	ipu6_isys_update_stream_watermark(av, false);
+-
+ 	mutex_lock(&av->isys->stream_mutex);
+ 	if (stream->nr_streaming == stream->nr_queues && stream->streaming)
+ 		ipu6_isys_video_set_streaming(av, 0, NULL);
+ 	list_del(&aq->node);
+ 	mutex_unlock(&av->isys->stream_mutex);
+ 
++	ipu6_isys_update_stream_watermark(av, false);
++
+ 	stream->nr_streaming--;
+ 	stream->streaming = 0;
+ 	mutex_unlock(&stream->mutex);

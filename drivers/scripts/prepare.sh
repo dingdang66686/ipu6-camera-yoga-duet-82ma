@@ -12,13 +12,9 @@
 # if offline(-capable) cache exists; a local copy is kept under baseline-cache/
 # so later builds work even without network.
 #
-# ov5678 and gc5035 are vendored inside baseline-cache/ and never track the
-# kernel version.  ov5678 is a standalone driver derived from the in-kernel
-# ov5675 driver (renamed symbols, OV5678 golden PLL/VTS values, OVTI5678-only
-# ACPI match); keeping its full source here guarantees it cannot drift with or
-# interfere with the in-kernel ov5675 driver.  gc5035 is NOT in the kernel tree
-# (Intel ipu6-drivers only).  Both are copied verbatim from baseline-cache/
-# each build; no patch is applied on top of them.
+# The vendored ov5675 module supports OVTI5675 and OVTI5678. Only the
+# latter uses the OV5678 timing profile and ov5678 media entity name.
+# Both sensor drivers are copied from baseline-cache/ for offline builds.
 #
 # This script is idempotent: it only re-generates files when the baseline or
 # the kernel version changes, and it bails loudly (never silently) on failure.
@@ -62,14 +58,15 @@ else
 fi
 
 # --- resolve kernel version -> upstream tag --------------------------------
-# kernelver comes from DKMS as e.g. '7.2.3-1-cachyos' or '7.2.3'.  We only
-# need the first three numeric components -> '7.2.3' -> tag 'v7.2.3'.
-KVER_RAW="${kernelver:-$(uname -r)}"
+# Prefer explicit $1 (passed via PRE_BUILD="scripts/prepare.sh $kernelver"),
+# then $kernelver env, then running kernel.  We only need the first three
+# numeric components -> '7.3.6' -> tag 'v7.3.6'.
+KVER_RAW="${1:-${kernelver:-$(uname -r)}}"
 KVER="$(printf '%s\n' "$KVER_RAW" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
 TAG="v${KVER}"
 
 # --- baseline definition ---------------------------------------------------
-# in-kernel baselines are fetched from gregkh/linux by tag; ov5678 and gc5035
+# in-kernel baselines are fetched from gregkh/linux by tag; ov5675 and gc5035
 # are vendored (copied verbatim from baseline-cache/, no patch applied).
 declare -A BASELINE=( )
 # int3472 needs 4 files but only discrete.c is patched; the other three are
@@ -82,6 +79,33 @@ INT3472_FETCH=(
   "drivers/platform/x86/intel/int3472/discrete_quirks.c"
   "drivers/platform/x86/intel/int3472/clk_and_regulator.c"
   "drivers/platform/x86/intel/int3472/led.c"
+)
+ISYS_FETCH=(
+  "drivers/media/pci/intel/ipu6/ipu6-isys.c"
+  "drivers/media/pci/intel/ipu6/ipu6-isys-csi2.c"
+  "drivers/media/pci/intel/ipu6/ipu6-fw-isys.c"
+  "drivers/media/pci/intel/ipu6/ipu6-isys-video.c"
+  "drivers/media/pci/intel/ipu6/ipu6-isys-queue.c"
+  "drivers/media/pci/intel/ipu6/ipu6-isys-subdev.c"
+  "drivers/media/pci/intel/ipu6/ipu6-isys-mcd-phy.c"
+  "drivers/media/pci/intel/ipu6/ipu6-isys-jsl-phy.c"
+  "drivers/media/pci/intel/ipu6/ipu6-isys-dwc-phy.c"
+  "drivers/media/pci/intel/ipu6/ipu6.h"
+  "drivers/media/pci/intel/ipu6/ipu6-bus.h"
+  "drivers/media/pci/intel/ipu6/ipu6-buttress.h"
+  "drivers/media/pci/intel/ipu6/ipu6-cpd.h"
+  "drivers/media/pci/intel/ipu6/ipu6-dma.h"
+  "drivers/media/pci/intel/ipu6/ipu6-fw-com.h"
+  "drivers/media/pci/intel/ipu6/ipu6-fw-isys.h"
+  "drivers/media/pci/intel/ipu6/ipu6-isys.h"
+  "drivers/media/pci/intel/ipu6/ipu6-isys-csi2.h"
+  "drivers/media/pci/intel/ipu6/ipu6-isys-queue.h"
+  "drivers/media/pci/intel/ipu6/ipu6-isys-subdev.h"
+  "drivers/media/pci/intel/ipu6/ipu6-isys-video.h"
+  "drivers/media/pci/intel/ipu6/ipu6-mmu.h"
+  "drivers/media/pci/intel/ipu6/ipu6-platform-buttress-regs.h"
+  "drivers/media/pci/intel/ipu6/ipu6-platform-isys-csi2-reg.h"
+  "drivers/media/pci/intel/ipu6/ipu6-platform-regs.h"
 )
 
 UPSTREAM="https://raw.githubusercontent.com/gregkh/linux/${TAG}"
@@ -129,7 +153,14 @@ fetch_baseline() {
   local dest_path="$SRC_DIR/$subdir/$dest"
   local cache_path="$CACHE_DIR/$KVER/$subdir/$dest"
 
-  # 1) fresh online fetch (overwrites anything stale)
+  # Reuse the exact kernel baseline for reproducible offline DKMS builds.
+  if [[ -s "$cache_path" ]]; then
+    cp -f "$cache_path" "$dest_path"
+    log "cached $TAG -> $subdir/$dest"
+    return 0
+  fi
+
+  # Fetch when the exact baseline is missing.
   if [ -n "$upstream_path" ]; then
     # Distinguish a write/permission failure (target dir not writable, e.g.
     # running as non-root into /usr/src) from a genuine network/download
@@ -193,65 +224,92 @@ fetch_baseline() {
   die "no baseline available for $subdir/$dest (network offline and no cache) - run once with network, or vendor the ${KVER} baseline"
 }
 
-# --- helper: apply a patch with fuzz tolerance ------------------------------
+# --- helper: apply a patch safely (dry-run before touching any file) --------
 # $1 = patch file
 # $2 = directory where the target file lives
 #
-# Because fetch_baseline() ALWAYS overwrites the target from a pristine
-# baseline (network or cache) just before this runs, "already applied" should
-# never happen in normal operation.  A clean -p1 apply is attempted first;
-# on failure we retry with a small fuzz to absorb minor line-drift from newer
-# kernels.  Any remaining reject leaves a .rej file -> hard error.
+# CRITICAL: Never apply a patch in-place and then retry on a partially-patched
+# file!  If hunk #1 fails while hunk #2 succeeds on the first try, a second
+# fuzzy pass against the already-modified file can silently apply hunk #2 a
+# SECOND time (e.g. duplicating an entry in ipu_supported_sensors[], which
+# crashes the kernel at boot via -EEXIST + ipu_bridge fwnode UAF).
+# Always validate with --dry-run first, try -F 0 then -F 2 max (never -F 3).
 apply_patch() {
-  local patch="$1" dir="$2"
+  local patch="$1" dir="$2" fuzz=""
   rm -f "$dir"/*.rej "$dir"/*.orig 2>/dev/null || true
-  if ! ( cd "$dir" && patch -p1 -f --no-backup-if-mismatch < "$patch" ) >/dev/null 2>&1; then
-    # try with fuzz for slightly-drifting baselines
-    if ! ( cd "$dir" && patch -p1 -f -F 3 --no-backup-if-mismatch < "$patch" ) >/dev/null 2>&1; then
-      if ls "$dir"/*.rej >/dev/null 2>&1; then
-        die "patch $(basename "$patch") did not apply cleanly (rejects in $dir) - baseline may have drifted for kernel $TAG; regenerate the patch from the new baseline or pin KVER"
-      else
-        die "patch $(basename "$patch") did not apply (too much drift for kernel $TAG)"
-      fi
-    fi
+  if ( cd "$dir" && patch -p1 --dry-run -f -F 0 < "$patch" ) >/dev/null 2>&1; then
+    fuzz=0
+  elif ( cd "$dir" && patch -p1 --dry-run -f -F 2 < "$patch" ) >/dev/null 2>&1; then
+    fuzz=2
+    log "WARNING: $(basename "$patch") required fuzz=2 on $TAG; consider refreshing the patch"
+  else
+    die "patch $(basename "$patch") did not apply cleanly (even with fuzz=2) - baseline drifted for kernel $TAG; regenerate the patch" 2
+  fi
+  if ! ( cd "$dir" && patch -p1 -f -F "$fuzz" --no-backup-if-mismatch < "$patch" ) >/dev/null 2>&1; then
+    die "patch $(basename "$patch") failed during apply after passing dry-run" 2
   fi
   rm -f "$dir"/*.orig "$dir"/*.rej 2>/dev/null || true
-  log "applied $(basename "$patch")"
+  log "applied $(basename "$patch") (fuzz=$fuzz)"
 }
 
 # --- main -------------------------------------------------------------------
-mkdir -p "$SRC_DIR/ov5678" "$SRC_DIR/gc5035" "$SRC_DIR/ipu_bridge" "$SRC_DIR/int3472"
+mkdir -p "$SRC_DIR/ov5675" "$SRC_DIR/gc5035" "$SRC_DIR/ipu_bridge" "$SRC_DIR/int3472" "$SRC_DIR/isys"
 
-# -- ov5678 (vendored standalone driver, always local; always overwrite so
+# -- ov5675 (vendored dual-ID driver, always local; always overwrite so
 #    re-runs are idempotent against the pristine vendored source) --
-mkdir -p "$SRC_DIR/ov5678"
-if [ -s "$CACHE_DIR/ov5678/ov5678.c" ]; then
-  cp -f "$CACHE_DIR/ov5678/ov5678.c" "$SRC_DIR/ov5678/ov5678.c"
+mkdir -p "$SRC_DIR/ov5675"
+if [ -s "$CACHE_DIR/ov5675/ov5675.c" ]; then
+  cp -f "$CACHE_DIR/ov5675/ov5675.c" "$SRC_DIR/ov5675/ov5675.c"
 else
-  die "vendored ov5678 driver is missing ($CACHE_DIR/ov5678/ov5678.c)"
+  die "vendored ov5675 driver is missing ($CACHE_DIR/ov5675/ov5675.c)"
 fi
 
 # -- ipu-bridge (in-kernel) --
 fetch_baseline ipu_bridge ipu-bridge.c "drivers/media/pci/intel/ipu-bridge.c"
 apply_patch "$PATCHES_DIR/002-ipu-bridge.patch" "$SRC_DIR/ipu_bridge"
+# Guard against duplicate ACPI HIDs in ipu_supported_sensors[] (causes -EEXIST
+# + fwnode UAF Oops during boot).
+dup_hids="$(grep -oE 'IPU_SENSOR_CONFIG\("[^"]+"' "$SRC_DIR/ipu_bridge/ipu-bridge.c" | sort | uniq -d)"
+if [ -n "$dup_hids" ]; then
+  die "duplicate entries in ipu-bridge.c ipu_supported_sensors[]: $dup_hids" 2
+fi
+for req_hid in GCTI5035 OVTI5678; do
+  cnt="$(grep -c "IPU_SENSOR_CONFIG(\"${req_hid}\"" "$SRC_DIR/ipu_bridge/ipu-bridge.c" || true)"
+  if [ "$cnt" -ne 1 ]; then
+    die "expected exactly 1 ${req_hid} entry in ipu-bridge.c, found ${cnt}" 2
+  fi
+done
 
 # -- int3472: four files, only discrete.c is patched --
 for f in "${INT3472_FETCH[@]}"; do
   base="$(basename "$f")"
   fetch_baseline int3472 "$base" "$f"
 done
-apply_patch "$PATCHES_DIR/003-int3472-discrete.patch" "$SRC_DIR/int3472"
+# New kernels already register all three regulator types. Applying the
+# old HID remap there would change the meaning of the same ACPI pins.
+if grep -q 'case INT3472_GPIO_TYPE_AVDD:' "$SRC_DIR/int3472/discrete.c" &&
+   grep -q 'case INT3472_GPIO_TYPE_DVDD:' "$SRC_DIR/int3472/discrete.c" &&
+   grep -q 'case INT3472_GPIO_TYPE_DOVDD:' "$SRC_DIR/int3472/discrete.c"; then
+  log "INT3472 provides all three supply types; skipping legacy patch 003"
+else
+  apply_patch "$PATCHES_DIR/003-int3472-discrete.patch" "$SRC_DIR/int3472"
+fi
 
-# -- gc5035 (vendored baseline, always local; always overwrite so re-runs are
-#    idempotent against the pristine baseline rather than a previously-patched
-#    file) --
+# -- gc5035 (vendored standalone driver, always local; always overwrite so
+#    re-runs are idempotent against the pristine vendored source) --
 mkdir -p "$SRC_DIR/gc5035"
 if [ -s "$CACHE_DIR/gc5035/gc5035.c" ]; then
   cp -f "$CACHE_DIR/gc5035/gc5035.c" "$SRC_DIR/gc5035/gc5035.c"
 else
-  die "vendored gc5035 baseline is missing ($CACHE_DIR/gc5035/gc5035.c)"
+  die "vendored gc5035 driver is missing ($CACHE_DIR/gc5035/gc5035.c)"
 fi
-apply_patch "$PATCHES_DIR/004-gc5035.patch" "$SRC_DIR/gc5035"
 
-log "all source files prepared: ov5678.c ipu-bridge.c int3472/*.c gc5035.c"
+# -- intel-ipu6-isys (in-kernel baseline + stop_streaming watermark order fix) --
+for f in "${ISYS_FETCH[@]}"; do
+  base="$(basename "$f")"
+  fetch_baseline isys "$base" "$f"
+done
+apply_patch "$PATCHES_DIR/005-ipu6-isys-watermark-order.patch" "$SRC_DIR/isys"
+
+log "all source files prepared: ov5675.c ipu-bridge.c int3472/*.c gc5035.c isys/*.c"
 exit 0

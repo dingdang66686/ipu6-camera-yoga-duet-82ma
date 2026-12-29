@@ -2,7 +2,7 @@
 # GC5035 iovdd/DOVDD 修复验证 (重启后运行)
 set -u
 echo "=========== 1. 模块 srcversion (应含修复) ==========="
-for m in intel_skl_int3472_discrete gc5035 ov5678 ipu-bridge; do
+for m in intel_skl_int3472_discrete gc5035 ov5675 ipu-bridge; do
   printf "%-30s " "$m"
   modinfo "$m" 2>/dev/null | grep -m1 srcversion || echo "(not loaded)"
 done

@@ -17,18 +17,22 @@
 #include <linux/version.h>
 #include <media/media-entity.h>
 #include <media/v4l2-async.h>
+#include <media/v4l2-common.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-fwnode.h>
 #include <media/v4l2-subdev.h>
 
-/* External clock frequency supported by the driver */
-#define GC5035_MCLK_RATE				24000000UL
+/* External clock frequency on Yoga Duet 82MA (19.2 MHz LPSS/INT3472 MCLK).
+ * With PLL reg 0xf8=0x58 (88), VCO = 1689.6 MHz -> 844.8 Mbps/lane
+ * (422.4 MHz DDR link frequency) -> 168.96 MHz pixel rate, matching the
+ * Windows gc5035.sys mode descriptor (168960000 / 844800000). */
+#define GC5035_MCLK_RATE				19200000UL
 /* Number of lanes supported by this driver */
 #define GC5035_DATA_LANES				2
 /* Bits per sample of sensor output */
 #define GC5035_BITS_PER_SAMPLE				10
 
-#define MIPI_FREQ		438000000LL
+#define MIPI_FREQ		422400000LL
 
 /* pixel rate = link frequency * 2 * lanes / BITS_PER_SAMPLE */
 #define GC5035_PIXEL_RATE		(MIPI_FREQ * 2LL * 2LL / 10)
@@ -53,9 +57,10 @@
 #define GC5035_EXPOSURE_MIN				4
 #define GC5035_EXPOSURE_STEP				1
 
-/* Analog gain control */
+/* Analog gain control (Q6 fixed-point: 64 = 1x .. 1024 = 16x, matching
+ * gc5035.aiqb CMC and Windows gc5035.sys which shifts left by 2 to Q8). */
 #define GC5035_REG_ANALOG_GAIN				0xb6
-#define GC5035_ANALOG_GAIN_MIN				256
+#define GC5035_ANALOG_GAIN_MIN				64
 #define GC5035_ANALOG_GAIN_MAX				(16 * GC5035_ANALOG_GAIN_MIN)
 #define GC5035_ANALOG_GAIN_STEP				1
 #define GC5035_ANALOG_GAIN_DEFAULT			GC5035_ANALOG_GAIN_MIN
@@ -75,7 +80,7 @@
 #define GC5035_REG_VTS_H				0x41
 #define GC5035_REG_VTS_L				0x42
 #define GC5035_VTS_H_MASK				0x3f
-#define GC5035_VTS_MAX					16383
+#define GC5035_VTS_MAX					16380
 #define GC5035_EXPOSURE_MARGIN				16
 
 #define GC5035_REG_CTRL_MODE				0x3e
@@ -140,24 +145,18 @@
 #define GC5035_DD_DELAY_US				(10 * 1000)
 #define GC5035_DD_TIMEOUT_US				(100 * 1000)
 
-/* The clock source index in INT3472 CLDB */
-#define INT3472_CLDB_CLKSRC_INDEX 	14
-
-/*
- * 82c0d13a-78c5-4244-9bb1-eb8b539a8d11
- * This _DSM GUID calls CLKC and CLKF.
- */
-static const guid_t clock_ctrl_guid =
-	GUID_INIT(0x82c0d13a, 0x78c5, 0x4244,
-		  0x9b, 0xb1, 0xeb, 0x8b, 0x53, 0x9a, 0x8d, 0x11);
-
 static const char * const gc5035_supplies[] = {
 	/*
-	 * Requested separately due to power sequencing needs:
-	 * "iovdd",	 * Power supply for I/O circuits *
+	 * The int3472 GPIO regulator driver (clk_and_regulator.c) rejects
+	 * supply names of 6 characters or longer, so the upstream "dvdd12"
+	 * and "avdd21" names cannot be registered on ACPI/INT3472 systems.
+	 * Use the shorter con_ids int3472 maps this sensor's rails to
+	 * instead: the handshake pin as "dvdd", the DVDD/IO pin as "dovdd"
+	 * and the power-enable pin as "avdd".
 	 */
-	"dvdd12",	/* Digital core power */
-	"avdd21",	/* Analog power */
+	"dovdd",	/* Digital I/O power */
+	"dvdd",		/* Digital core power */
+	"avdd",		/* Analog power */
 };
 
 struct gc5035_regval {
@@ -193,8 +192,6 @@ struct gc5035_mode {
 
 
 struct gc5035_power_ctrl {
-	/* Control Logic ACPI device */
-	struct acpi_device *ctrl_logic;
 	/* GPIO for reset */
 	struct gpio_desc *reset_gpio;
 	/* GPIO for power enable */
@@ -203,8 +200,6 @@ struct gc5035_power_ctrl {
 	struct gpio_desc *pled_gpio;
 
 	int status;
-	/* Clock source index */
-	u8 clk_source_index;
 };
 
 struct gc5035 {
@@ -213,13 +208,13 @@ struct gc5035 {
 	unsigned long mclk_rate;
 	//struct gpio_desc *resetb_gpio;
 	///struct gpio_desc *pwdn_gpio;
-	struct regulator *iovdd_supply;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(gc5035_supplies)];
 
 	struct v4l2_subdev subdev;
 	struct media_pad pad;
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl *exposure;
+	struct v4l2_ctrl *analogue_gain;
 	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *vblank;
 
@@ -794,8 +789,7 @@ static const struct gc5035_regval gc5035_1296x972_regs[] = {
 /*
  * Xclk 24Mhz
  * Pclk 87.6Mhz
- * linelength 672{0x2a0)
- * framelength 2232{0x8b8)
+ * linelength 1460{0x5b4)  (reg 0x05/0x06 = 0x02DA, X2 per datasheet)
  * grabwindow_width 1280
  * grabwindow_height 720
  * max_framerate 30fps
@@ -928,7 +922,9 @@ static const struct gc5035_mode gc5035_modes[] = {
 		.max_fps = 30,
 		.exp_def = 0x258,
 		.hts_def = 1460,
-		.vts_def = 2008,
+		/* Binning mode reads the full 1960-row array, so the
+		 * datasheet minimum frame length is win_height + 36 = 1996. */
+		.vts_def = 1996,
 		.reg_list = gc5035_1296x972_regs,
 		.num_regs = ARRAY_SIZE(gc5035_1296x972_regs),
 	},
@@ -937,7 +933,8 @@ static const struct gc5035_mode gc5035_modes[] = {
 		.height = 720,
 		.max_fps = 60,
 		.exp_def = 0x258,
-		.hts_def = 1896,
+		.hts_def = 1460,
+		/* This mode is specified for 60 fps, which vts 1536 provides. */
 		.vts_def = 1536,
 		.reg_list = gc5035_1280x720_regs,
 		.num_regs = ARRAY_SIZE(gc5035_1280x720_regs),
@@ -950,7 +947,7 @@ static const char * const gc5035_test_pattern_menu[] = {
 };
 
 static const s64 gc5035_link_freqs[] = {
-	438000000,
+	MIPI_FREQ,
 };
 
 static u64 __maybe_unused gc5035_link_to_pixel_rate(u32 f_index)
@@ -962,142 +959,69 @@ static u64 __maybe_unused gc5035_link_to_pixel_rate(u32 f_index)
 	return pixel_rate;
 }
 
-static struct gpio_desc* gc5035_get_gpio(struct gc5035 *gc5035,
-					  const char* name)
+static int gc5035_init_power_ctrl(struct gc5035 *gc5035)
 {
 	struct device *dev = &gc5035->client->dev;
-	struct gpio_desc* gpio;
-	int ret;
+	struct gc5035_power_ctrl *power = &gc5035->power;
 
-	gpio = devm_gpiod_get(dev, name, GPIOD_OUT_HIGH);
-	ret = PTR_ERR_OR_ZERO(gpio);
-	if (ret < 0) {
-		gpio = NULL;
-		dev_warn(dev, "failed to get %s gpio: %d\n", name, ret);
-	}
+	power->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(power->reset_gpio))
+		return PTR_ERR(power->reset_gpio);
 
-	return gpio;
-}
+	power->pwren_gpio = devm_gpiod_get_optional(dev, "pwren", GPIOD_OUT_LOW);
+	if (IS_ERR(power->pwren_gpio))
+		return PTR_ERR(power->pwren_gpio);
 
-static void gc5035_init_power_ctrl(struct gc5035 *gc5035)
-{
-	struct gc5035_power_ctrl* power = &gc5035->power;
-	acpi_handle handle = ACPI_HANDLE(&gc5035->client->dev);
-	struct acpi_handle_list dep_devices;
-	acpi_status status;
-	int i = 0;
-	struct acpi_buffer buffer = { ACPI_ALLOCATE_BUFFER, NULL };
-	union acpi_object *obj;
+	power->pled_gpio = devm_gpiod_get_optional(dev, "pled", GPIOD_OUT_LOW);
+	if (IS_ERR(power->pled_gpio))
+		return PTR_ERR(power->pled_gpio);
 
-	power->ctrl_logic = NULL;
-	if (!acpi_has_method(handle, "_DEP"))
-		return;
-
-	/* Call _DEP method of OV13B */
-	status = acpi_evaluate_reference(handle, "_DEP", NULL, &dep_devices);
-	if (ACPI_FAILURE(status)) {
-		acpi_handle_debug(handle, "Failed to evaluate _DEP.\n");
-		return;
-	}
-
-	/* Find INT3472 in _DEP */
-	for (i = 0; i < dep_devices.count; i++) {
-		struct acpi_device *dep_device = NULL;
-		const char* dep_hid = NULL;
-
-		if (dep_devices.handles[i]) {
-		#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 17, 0)
-			acpi_bus_get_device(dep_devices.handles[i], &dep_device);
-		#else
-			dep_device = acpi_fetch_acpi_dev(dep_devices.handles[i]);
-		#endif
-		}
-		if (dep_device)
-			dep_hid = acpi_device_hid(dep_device);
-		if (dep_hid && strcmp("INT3472", dep_hid) == 0) {
-			power->ctrl_logic = dep_device;
-			break;
-		}
-	}
-
-	/* If we got INT3472 acpi device, read which clock source we'll use */
-	if (power->ctrl_logic == NULL)
-		return;
-	status = acpi_evaluate_object(power->ctrl_logic->handle,
-				      "CLDB", NULL, &buffer);
-	if (ACPI_FAILURE(status)) {
-		dev_warn(&gc5035->client->dev, "Read INT3472 CLDB failed");
-		return;
-	}
-
-	obj = buffer.pointer;
-	if (!obj)
-		dev_warn(&gc5035->client->dev, "INT3472 CLDB return NULL");
-	if (obj->type != ACPI_TYPE_BUFFER) {
-		acpi_handle_err(power->ctrl_logic->handle,
-				"CLDB object is not an ACPI buffer\n");
-		kfree(obj);
-		return;
-	}
-	if (obj->buffer.length < INT3472_CLDB_CLKSRC_INDEX + 1) {
-		acpi_handle_err(power->ctrl_logic->handle,
-				"The CLDB buffer size is wrong\n");
-		kfree(obj);
-		return;
-	}
-
-	/* Get the clock source index */
-	gc5035->power.clk_source_index =
-		obj->buffer.pointer[INT3472_CLDB_CLKSRC_INDEX];
-	kfree(obj);
-
-	/* Get gpios mapped by INT3472 driver */
-	power->reset_gpio = gc5035_get_gpio(gc5035, "reset");
-	power->pwren_gpio = gc5035_get_gpio(gc5035, "pwren");
-	power->pled_gpio = gc5035_get_gpio(gc5035, "pled");
-	power->status = 0;
+	return 0;
 }
 
 static void gc5035_set_power(struct gc5035 *gc5035, int on)
 {
-	struct gc5035_power_ctrl* power = &gc5035->power;
+	struct gc5035_power_ctrl *power = &gc5035->power;
 
 	on = (on ? 1 : 0);
 	if (on == power->status)
 		return;
 
-	/* First, set reset pin as low */
-	if (power->reset_gpio) {
-		gpiod_set_value_cansleep(power->reset_gpio, 0);
-		msleep(5);
+	if (on) {
+		/* Bring up the DVDD/AVDD rails, then enable the sensor clock
+		 * and finally release reset once power is stable. */
+		if (regulator_bulk_enable(ARRAY_SIZE(gc5035_supplies),
+					  gc5035->supplies))
+			dev_err(&gc5035->client->dev,
+				"failed to enable supplies\n");
+
+		if (gc5035->mclk)
+			clk_prepare_enable(gc5035->mclk);
+
+		/* Reset is GPIO_ACTIVE_LOW, so a logical 0 deasserts it and
+		 * lets the sensor come out of reset and answer on I2C. */
+		if (power->reset_gpio)
+			gpiod_set_value_cansleep(power->reset_gpio, 0);
+
+		if (power->pwren_gpio)
+			gpiod_set_value_cansleep(power->pwren_gpio, 1);
+		if (power->pled_gpio)
+			gpiod_set_value_cansleep(power->pled_gpio, 1);
+	} else {
+		if (power->reset_gpio)
+			gpiod_set_value_cansleep(power->reset_gpio, 1);
+		if (power->pwren_gpio)
+			gpiod_set_value_cansleep(power->pwren_gpio, 0);
+		if (power->pled_gpio)
+			gpiod_set_value_cansleep(power->pled_gpio, 0);
+
+		if (gc5035->mclk)
+			clk_disable_unprepare(gc5035->mclk);
+
+		regulator_bulk_disable(ARRAY_SIZE(gc5035_supplies),
+				       gc5035->supplies);
 	}
 
-	/* Use _DSM of INT3472 to enable clock */
-	if (power->ctrl_logic) {
-		u8 clock_args[] = { power->clk_source_index, on, 0x01,};
-		union acpi_object clock_ctrl_args = {
-			.buffer = {
-				.type = ACPI_TYPE_BUFFER,
-				.length = 3,
-				.pointer = clock_args,
-			},
-		};
-		acpi_evaluate_dsm(power->ctrl_logic->handle,
-				  &clock_ctrl_guid, 0x00, 0x01,
-				  &clock_ctrl_args);
-	}
-
-	/* Set power pin and privacy LED pin */
-	if (power->pwren_gpio)
-		gpiod_set_value_cansleep(power->pwren_gpio, on);
-	if (power->pled_gpio)
-		gpiod_set_value_cansleep(power->pled_gpio, on);
-
-	/* If we need to power on, set reset pin to high at last */
-	if (on && power->reset_gpio) {
-		gpiod_set_value_cansleep(power->reset_gpio, 1);
-		msleep(5);
-	}
 	power->status = on;
 }
 
@@ -1139,7 +1063,7 @@ static int gc5035_otp_read_data(struct gc5035 *gc5035, u16 bit_addr, u8 *data,
 				size_t length)
 {
 	size_t i;
-	int ret;
+	int ret, done;
 
 	if (WARN_ON(bit_addr % 8))
 		return -EINVAL;
@@ -1179,9 +1103,10 @@ static int gc5035_otp_read_data(struct gc5035 *gc5035, u16 bit_addr, u8 *data,
 	}
 
 out_read_done:
-	gc5035_write_reg(gc5035, GC5035_REG_OTP_MODE, GC5035_OTP_READ_DONE);
+	done = gc5035_write_reg(gc5035, GC5035_REG_OTP_MODE,
+				GC5035_OTP_READ_DONE);
 
-	return ret;
+	return ret ?: done;
 }
 
 static int gc5035_read_otp_regs(struct gc5035 *gc5035)
@@ -1427,7 +1352,7 @@ static int gc5035_set_otp_config(struct gc5035 *gc5035)
 {
 	struct device *dev = &gc5035->client->dev;
 	u8 otp_id[GC5035_OTP_ID_SIZE];
-	int ret;
+	int ret, cleanup;
 
 	ret = gc5035_write_array(gc5035, gc5035_otp_init_regs,
 				 ARRAY_SIZE(gc5035_otp_init_regs));
@@ -1446,6 +1371,7 @@ static int gc5035_set_otp_config(struct gc5035 *gc5035)
 	if (!gc5035->otp_read || memcmp(gc5035->otp_id, otp_id, sizeof(otp_id))) {
 		dev_dbg(dev, "reading OTP configuration\n");
 
+		gc5035->otp_read = false;
 		memset(&gc5035->otp_regs, 0, sizeof(gc5035->otp_regs));
 		memset(&gc5035->dpc, 0, sizeof(gc5035->dpc));
 
@@ -1461,18 +1387,38 @@ static int gc5035_set_otp_config(struct gc5035 *gc5035)
 	}
 
 	ret = gc5035_otp_update(gc5035);
-	if (ret < 0)
-		return ret;
 
 out_otp_exit:
-	ret = gc5035_write_array(gc5035, gc5035_otp_exit_regs,
-				 ARRAY_SIZE(gc5035_otp_exit_regs));
-	if (ret) {
-		dev_err(dev, "failed to write otp exit reg\n");
-		return ret;
-	}
+	cleanup = gc5035_write_array(gc5035, gc5035_otp_exit_regs,
+				     ARRAY_SIZE(gc5035_otp_exit_regs));
+	if (cleanup)
+		dev_err(dev, "failed to exit OTP mode: %d\n", cleanup);
 
-	return ret;
+	return ret ?: cleanup;
+}
+
+static int gc5035_get_selection(struct v4l2_subdev *sd,
+				struct v4l2_subdev_state *sd_state,
+				struct v4l2_subdev_selection *sel)
+{
+	struct gc5035 *gc5035 = to_gc5035(sd);
+	const struct gc5035_mode *mode = gc5035->cur_mode;
+
+	/* GC5035 is a fixed-size sensor without cropping; every mode maps
+	 * the full visible pixel array. Return the full-frame rectangle for
+	 * crop bounds, default crop and active crop alike.
+	 */
+	if (sel->target != V4L2_SEL_TGT_CROP &&
+	    sel->target != V4L2_SEL_TGT_CROP_DEFAULT &&
+	    sel->target != V4L2_SEL_TGT_CROP_BOUNDS)
+		return -EINVAL;
+
+	sel->r.left = 0;
+	sel->r.top = 0;
+	sel->r.width = mode->width;
+	sel->r.height = mode->height;
+
+	return 0;
 }
 
 static int gc5035_set_fmt(struct v4l2_subdev *sd,
@@ -1511,6 +1457,16 @@ static int gc5035_set_fmt(struct v4l2_subdev *sd,
 		__v4l2_ctrl_modify_range(gc5035->vblank, vblank_def,
 					 GC5035_VTS_MAX - mode->height,
 					 1, vblank_def);
+		/*
+		 * Reset the vblank control value to this mode's default.
+		 * __v4l2_ctrl_modify_range() only changes the range, not the
+		 * value, so switching from a smaller mode (e.g. 1296x972 with
+		 * vblank_def 1036) to 2592x1944 would otherwise keep a stale
+		 * vblank (1036), pushing VTS to 2980 and dropping the sensor
+		 * to ~20fps instead of the native 30fps (VTS 2008).
+		 */
+		gc5035->vblank->val = vblank_def;
+		gc5035->vblank->cur.val = vblank_def;
 	}
 	mutex_unlock(&gc5035->mutex);
 
@@ -1600,7 +1556,7 @@ static int __gc5035_start_stream(struct gc5035 *gc5035)
 	if (ret)
 		return ret;
 
-	gc5035_write_reg(gc5035, GC5035_PAGE_REG, 0);
+	ret = gc5035_write_reg(gc5035, GC5035_PAGE_REG, 0);
 	if (ret)
 		return ret;
 
@@ -1608,19 +1564,19 @@ static int __gc5035_start_stream(struct gc5035 *gc5035)
 				GC5035_MODE_STREAMING);
 }
 
-static void __gc5035_stop_stream(struct gc5035 *gc5035)
+static int __gc5035_stop_stream(struct gc5035 *gc5035)
 {
 	int ret;
-	struct i2c_client *client = gc5035->client;
 
 	ret = gc5035_write_reg(gc5035, GC5035_PAGE_REG, 0);
+	if (!ret)
+		ret = gc5035_write_reg(gc5035, GC5035_REG_CTRL_MODE,
+				       GC5035_MODE_SW_STANDBY);
 	if (ret)
-		dev_err(&client->dev, "failed to stop streaming!");
+		dev_err(&gc5035->client->dev, "failed to stop streaming: %d\n", ret);
 
-	if(gc5035_write_reg(gc5035, GC5035_REG_CTRL_MODE,
-				GC5035_MODE_SW_STANDBY))
-		dev_err(&client->dev, "failed to stop streaming");
 	gc5035_set_power(gc5035, 0);
+	return ret;
 }
 
 static int gc5035_s_stream(struct v4l2_subdev *sd, int on)
@@ -1644,11 +1600,12 @@ static int gc5035_s_stream(struct v4l2_subdev *sd, int on)
 		ret = __gc5035_start_stream(gc5035);
 		if (ret) {
 			dev_err(&client->dev, "start stream failed\n");
+			gc5035_set_power(gc5035, 0);
 			pm_runtime_put(&client->dev);
 			goto unlock_and_return;
 		}
 	} else {
-		__gc5035_stop_stream(gc5035);
+		ret = __gc5035_stop_stream(gc5035);
 		pm_runtime_put(&client->dev);
 	}
 
@@ -1727,6 +1684,7 @@ static const struct v4l2_subdev_pad_ops gc5035_pad_ops = {
 #endif
 	.enum_mbus_code = gc5035_enum_mbus_code,
 	.enum_frame_size = gc5035_enum_frame_sizes,
+	.get_selection = gc5035_get_selection,
 	.get_fmt = gc5035_get_fmt,
 	.set_fmt = gc5035_set_fmt,
 };
@@ -1745,27 +1703,6 @@ static const struct v4l2_subdev_internal_ops gc5035_internal_ops = {
 	.init_state = gc5035_entity_init_cfg,
 };
 #endif
-
-static int gc5035_set_exposure(struct gc5035 *gc5035, u32 val)
-{
-	u32 caltime = 0;
-	int ret = 0;
-
-	caltime = val / 2;
-	caltime = caltime * 2;
-	gc5035->Dgain_ratio = 256 * val / caltime;
-
-	ret = gc5035_write_reg(gc5035, GC5035_PAGE_REG, 0);
-	if (ret)
-		return ret;
-
-	ret = gc5035_write_reg(gc5035, GC5035_REG_EXPOSURE_H,
-			       (val >> 8) & GC5035_EXPOSURE_H_MASK);
-	if (ret)
-		return ret;
-
-	return gc5035_write_reg(gc5035, GC5035_REG_EXPOSURE_L, val & 0xff);
-}
 
 static u32 GC5035_AGC_Param[17][2] = {
 		{  256,  0 },
@@ -1791,11 +1728,15 @@ static int gc5035_set_analogue_gain(struct gc5035 *gc5035, u32 a_gain)
 {
 	int ret = 0, i = 0;
 	u32 temp_gain = 0;
+	u32 dgain_ratio = gc5035->Dgain_ratio ? gc5035->Dgain_ratio : 256;
 
+	/* Convert Q6 gain code (64 = 1x .. 1024 = 16x) to Q8 (256 .. 4096),
+	 * matching Windows gc5035.sys (shl eax, 2) and gc5035.aiqb CMC. */
+	a_gain <<= 2;
 	if (a_gain < 0x100)
 		a_gain = 0x100;
-	else if (a_gain > GC5035_ANALOG_GAIN_MAX)
-		a_gain = GC5035_ANALOG_GAIN_MAX;
+	else if (a_gain > 0x1000)
+		a_gain = 0x1000;
 	for (i = 16; i >= 0; i--) {
 		if (a_gain >= GC5035_AGC_Param[i][0])
 			break;
@@ -1804,26 +1745,73 @@ static int gc5035_set_analogue_gain(struct gc5035 *gc5035, u32 a_gain)
 	ret = gc5035_write_reg(gc5035, GC5035_PAGE_REG, 0);
 	if (ret)
 		return ret;
-	ret |= gc5035_write_reg(gc5035,
+	ret = gc5035_write_reg(gc5035,
 			GC5035_REG_ANALOG_GAIN, GC5035_AGC_Param[i][1]);
-	temp_gain = a_gain;
-	temp_gain = temp_gain * gc5035->Dgain_ratio / GC5035_AGC_Param[i][0];
+	if (ret)
+		return ret;
+	temp_gain = a_gain * dgain_ratio / GC5035_AGC_Param[i][0];
+	if (temp_gain > 0x0ffc)
+		temp_gain = 0x0ffc;
 
-	ret |= gc5035_write_reg(gc5035,
+	ret = gc5035_write_reg(gc5035,
 			GC5035_REG_DIGI_GAIN_H,
 			(temp_gain >> 8) & 0x0f);
-	ret |= gc5035_write_reg(gc5035,
+	if (ret)
+		return ret;
+	ret = gc5035_write_reg(gc5035,
 			GC5035_REG_DIGI_GAIN_L,
 			temp_gain & 0xfc);
 	return ret;
 }
 
-static int gc5035_set_vblank(struct gc5035 *gc5035, u32 val)
+static int gc5035_set_exposure(struct gc5035 *gc5035, u32 val)
 {
-	int frame_length = 0;
+	u32 caltime;
+	u32 old_ratio = gc5035->Dgain_ratio;
 	int ret;
 
-	frame_length = val + gc5035->cur_mode->height;
+	/* GC5035 shutter granularity is 4 lines; align down to a multiple of 4
+	 * and fold the fractional remainder into digital gain via Dgain_ratio,
+	 * matching Windows gc5035.sys. */
+	if (val < GC5035_EXPOSURE_MIN)
+		val = GC5035_EXPOSURE_MIN;
+	caltime = val & ~3U;
+	if (caltime < GC5035_EXPOSURE_MIN)
+		caltime = GC5035_EXPOSURE_MIN;
+	gc5035->Dgain_ratio = (val << 8) / caltime;
+
+	ret = gc5035_write_reg(gc5035, GC5035_PAGE_REG, 0);
+	if (ret)
+		return ret;
+
+	ret = gc5035_write_reg(gc5035, GC5035_REG_EXPOSURE_H,
+			       (caltime >> 8) & GC5035_EXPOSURE_H_MASK);
+	if (ret)
+		return ret;
+
+	ret = gc5035_write_reg(gc5035, GC5035_REG_EXPOSURE_L, caltime & 0xff);
+	if (ret)
+		return ret;
+
+	/* Re-apply digital gain if Dgain_ratio changed, since V4L2 updates
+	 * EXPOSURE and ANALOGUE_GAIN as independent controls. */
+	if (gc5035->Dgain_ratio != old_ratio && gc5035->analogue_gain)
+		ret = gc5035_set_analogue_gain(gc5035,
+					       gc5035->analogue_gain->val);
+
+	return ret;
+}
+
+static int gc5035_set_vblank(struct gc5035 *gc5035, u32 val)
+{
+	u32 frame_length;
+	int ret;
+
+	/* GC5035 VTS register is 4-line aligned; round up so VTS never drops
+	 * below exposure + GC5035_EXPOSURE_MARGIN. */
+	frame_length = round_up(val + gc5035->cur_mode->height, 4);
+	if (frame_length > GC5035_VTS_MAX)
+		frame_length = GC5035_VTS_MAX;
 
 	ret = gc5035_write_reg(gc5035, GC5035_PAGE_REG, 0);
 	if (ret)
@@ -1947,7 +1935,7 @@ static int gc5035_initialize_controls(struct gc5035 *gc5035)
 	gc5035->vblank = v4l2_ctrl_new_std(handler, &gc5035_ctrl_ops,
 					   V4L2_CID_VBLANK, vblank_def,
 					   GC5035_VTS_MAX - mode->height,
-					   4, vblank_def);
+					   1, vblank_def);
 
 	exposure_max = mode->vts_def - GC5035_EXPOSURE_MARGIN;
 	gc5035->exposure = v4l2_ctrl_new_std(handler, &gc5035_ctrl_ops,
@@ -1956,9 +1944,12 @@ static int gc5035_initialize_controls(struct gc5035 *gc5035)
 					     GC5035_EXPOSURE_STEP,
 					     mode->exp_def);
 
-	v4l2_ctrl_new_std(handler, &gc5035_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
-			  GC5035_ANALOG_GAIN_MIN, GC5035_ANALOG_GAIN_MAX,
-			  GC5035_ANALOG_GAIN_STEP, GC5035_ANALOG_GAIN_DEFAULT);
+	gc5035->analogue_gain = v4l2_ctrl_new_std(handler, &gc5035_ctrl_ops,
+						  V4L2_CID_ANALOGUE_GAIN,
+						  GC5035_ANALOG_GAIN_MIN,
+						  GC5035_ANALOG_GAIN_MAX,
+						  GC5035_ANALOG_GAIN_STEP,
+						  GC5035_ANALOG_GAIN_DEFAULT);
 
 	v4l2_ctrl_new_std(handler, &gc5035_ctrl_ops, V4L2_CID_DIGITAL_GAIN,
                           GC5035_DIGI_GAIN_MIN, GC5035_DIGI_GAIN_MAX,
@@ -1968,6 +1959,14 @@ static int gc5035_initialize_controls(struct gc5035 *gc5035)
 				     V4L2_CID_TEST_PATTERN,
 				     ARRAY_SIZE(gc5035_test_pattern_menu) - 1,
 				     0, 0, gc5035_test_pattern_menu);
+
+	/* The GC5035 is a rear-facing sensor with no rotation; report that so
+	 * userspace applies the correct (non-mirrored) orientation policy. */
+	v4l2_ctrl_new_std_menu(handler, NULL, V4L2_CID_CAMERA_ORIENTATION,
+			       V4L2_CAMERA_ORIENTATION_BACK, 0,
+			       V4L2_CAMERA_ORIENTATION_BACK);
+	v4l2_ctrl_new_std(handler, NULL, V4L2_CID_CAMERA_SENSOR_ROTATION,
+			  0, 360, 90, 0);
 
 	if (handler->error) {
 		ret = handler->error;
@@ -2072,38 +2071,33 @@ static int gc5035_probe(struct i2c_client *client)
 	struct gc5035 *gc5035;
 	struct v4l2_subdev *sd;
 	int ret, i;
-	u32 freq = 192000000UL;
 
 	gc5035 = devm_kzalloc(dev, sizeof(*gc5035), GFP_KERNEL);
 	if (!gc5035)
 		return -ENOMEM;
 
 	gc5035->client = client;
-	gc5035_init_power_ctrl(gc5035);
-	gc5035_set_power(gc5035, 1);
-	
+
 	gc5035->cur_mode = &gc5035_modes[0];
+	gc5035->Dgain_ratio = 256;
 
-	ret = clk_set_rate(gc5035->mclk, freq);
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "Failed to set mclk rate\n");
-	gc5035->mclk_rate = clk_get_rate(gc5035->mclk);
-	if (gc5035->mclk_rate != freq)
-		dev_warn(dev, "mclk rate set to %lu instead of requested %u\n",
-			 gc5035->mclk_rate, freq);
-	gc5035->iovdd_supply = devm_regulator_get(dev, "iovdd");
-	if (IS_ERR(gc5035->iovdd_supply))
-		return dev_err_probe(dev, PTR_ERR(gc5035->iovdd_supply),
-				     "Failed to get iovdd regulator\n");
-
+	/* Get the GPIO-backed DVDD/AVDD regulators registered by INT3472. */
 	for (i = 0; i < ARRAY_SIZE(gc5035_supplies); i++)
 		gc5035->supplies[i].supply = gc5035_supplies[i];
-	ret = devm_regulator_bulk_get(&gc5035->client->dev,
-				       ARRAY_SIZE(gc5035_supplies),
-				       gc5035->supplies);
+	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(gc5035_supplies),
+				      gc5035->supplies);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to get regulators\n");
-    
+
+	/* Get the sensor clock through the clk framework. On this ACPI/INT3472
+	 * system int3472 registers a fixed-rate clock and toggles it through
+	 * its _DSM, so no rate change is needed or possible here. */
+	gc5035->mclk = devm_v4l2_sensor_clk_get(dev, NULL);
+	if (IS_ERR(gc5035->mclk)) {
+		dev_warn(dev, "Failed to get mclk: %ld\n", PTR_ERR(gc5035->mclk));
+		gc5035->mclk = NULL;
+	}
+
 	mutex_init(&gc5035->mutex);
 	sd = &gc5035->subdev;
 	v4l2_i2c_subdev_init(sd, client, &gc5035_subdev_ops);
@@ -2115,6 +2109,15 @@ static int gc5035_probe(struct i2c_client *client)
 		dev_err_probe(dev, ret, "Failed to initialize controls\n");
 		goto err_destroy_mutex;
 	}
+	ret = gc5035_init_power_ctrl(gc5035);
+	if (ret) {
+		dev_err_probe(dev, ret, "Failed to get power GPIOs\n");
+		goto err_free_handler;
+	}
+	gc5035_set_power(gc5035, 1);
+	if (gc5035->mclk)
+		gc5035->mclk_rate = clk_get_rate(gc5035->mclk);
+
 	ret = gc5035_runtime_resume(dev);
 	if (ret) {
 		dev_err_probe(dev, ret, "Failed to power on\n");

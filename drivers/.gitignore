@@ -27,7 +27,10 @@ dkms.conf.bak_*
 # NOTE: src/psys/*.c are VENDORED (verbatim Intel ipu6-drivers sources, PSYS is
 # fully out-of-tree) and ARE tracked, so they are explicitly un-ignored below.
 /src/ov5678/*.c
+/src/ov5675/*.c
 /src/gc5035/*.c
 /src/ipu_bridge/*.c
 /src/int3472/*.c
+/src/isys/*.c
+/src/isys/*.h
 !/src/psys/*.c

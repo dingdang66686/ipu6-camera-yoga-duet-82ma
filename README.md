@@ -44,7 +44,7 @@
 ├─────────────────────────────────────────────────────────────┤
 │  桥接/电源：ipu-bridge、intel_skl_int3472_discrete  ← drivers/│
 ├─────────────────────────────────────────────────────────────┤
-│  传感器驱动：ov5678、gc5035                          ← drivers/│
+│  传感器驱动：ov5675、gc5035                          ← drivers/│
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -64,9 +64,9 @@ ipu6-camera-yoga-duet-82ma/
 ├── drivers/          # 内核层：统一 DKMS 包（5 个模块，含 PSYS）
 │   ├── dkms.conf     ·  install.sh  ·  Makefile
 │   ├── scripts/prepare.sh        # 按内核版本抓取 in-kernel 基线 + 打补丁
-│   ├── patches/{002,003,004}-*.patch
+│   ├── patches/{002,003,005}-*.patch
 │   ├── baseline-cache/           # 基线缓存 + vendored 源码
-│   └── src/{ov5678,gc5035,ipu_bridge,int3472,psys}/
+│   └── src/{ov5675,gc5035,ipu_bridge,int3472,isys,psys}/
 │       └── README.md             # 驱动层详细文档
 ├── hal/              # 用户态层：libcamhal 配置快照 + 工具脚本
 │   ├── configs/                  # /etc/camera/ipu6 的完整快照（含 .aiqb）
@@ -85,7 +85,7 @@ ipu6-camera-yoga-duet-82ma/
 
 | 文档 | 内容 |
 |---|---|
-| [`drivers/README.md`](drivers/README.md) | 内核层：5 个 DKMS 模块、构建机制 |
+| [`drivers/README.md`](drivers/README.md) | 内核层：6 个 DKMS 模块、构建机制 |
 | [`hal/README.md`](hal/README.md) | 用户态层：HAL 枚举机制、配置改动逐项解释 |
 | **[`docs/WINDOWS-REVERSE-ENGINEERING.md`](docs/WINDOWS-REVERSE-ENGINEERING.md)** | **★ Windows 驱动逆向与参数提取全过程**（含免责声明）：如何从厂商 `.sys`/`.aiqb`/ACPI/graph XML 逆向出 PLL/VTS、CCM、GPIO 映射等"金标准"参数 |
 
@@ -109,17 +109,19 @@ paru -S --noconfirm intel-ipu6-camera-bin intel-ipu6-camera-hal-git icamerasrc-g
 
 ### 1. 安装内核驱动（DKMS，含 PSYS）
 
+以下命令适用于全新安装。已有旧版的用户请先阅读[模块迁移和实机验证说明](drivers/README.md)。
+
 ```bash
 cd drivers
-sudo bash install.sh          # add → build → install（5 个模块）
-sudo mkinitcpio -P            # 重建 initramfs
+sudo bash install.sh          # add → build → install（6 个模块）
+sudo mkinitcpio -P            # CachyOS Limine 改用 sudo limine-mkinitcpio linux-cachyos
 sudo reboot
 ```
 
 重启后校验：
 
 ```bash
-sudo bash install.sh verify   # 检查 5 个模块的 vermagic 是否匹配当前内核
+sudo bash install.sh verify   # 检查 6 个模块的 vermagic 是否匹配当前内核
 ```
 
 ### 2. 部署 HAL 配置
@@ -160,17 +162,17 @@ PSYS 会自动重建，不再需要手动编译。
 
 ### 两类源码来源
 
-- **in-kernel 基线 + 补丁**（`ipu-bridge`、`int3472`）：`scripts/prepare.sh` 按内核
+- **in-kernel 基线 + 补丁**（`ipu-bridge`、`int3472`、`isys`）：`scripts/prepare.sh` 按内核
   版本从 `gregkh/linux` 抓取对应 tag 的原始 `.c`，再打本仓库补丁；抓取结果缓存到
   `baseline-cache/<kver>/`，离线也能重建。
-- **vendored**（`ov5678`、`gc5035`、`psys`）：完整源码随包发布，不依赖网络，也不会
+- **vendored**（`ov5675`、`gc5035`、`psys`）：完整源码随包发布，不依赖网络，也不会
   随内核版本漂移。
 
-### ov5678 为何是独立驱动而非改 in-tree ov5675？
+### OV5678 如何兼容 OV5675？
 
-in-tree 的 `ov5675` 驱动不能直接用于 OV5678（PLL/VTS 值不同，且 ACPI match 会与
-内置驱动冲突）。本仓库把 `ov5678` 做成**符号重命名 + OV5678 专用参数**的独立驱动，
-确保不干扰内置 `ov5675`。
+同一个 `ov5675.ko` 根据 ACPI HID 或设备树 compatible 选择配置。OVTI5678 复用 OV5675 寄存器表，
+使用独立 PLL 和帧长，通过 V4L2 保留 `ov5678` 媒体实体前缀。HAL XML 无需改名。
+
 
 ---
 
@@ -217,14 +219,9 @@ pw-cli ls Node | grep icamera
 
 ## 已知注意事项
 
-1. **`/etc/modprobe.d` 的 softdep 可能过时**：本机曾存在
-   `softdep ipu_bridge pre: ov5675 gc5035`，其中 `ov5675` 应为 `ov5678`。
-   安装后请检查并按需修正：
-   ```bash
-   grep -rn "ov5675" /etc/modprobe.d/ /etc/modules-load.d/ 2>/dev/null
-   # 如命中，将 ov5675 改为 ov5678
-   ```
-2. **initramfs**：每次安装/更新 DKMS 模块后都需 `sudo mkinitcpio -P`。
+1. **模块迁移**：检查旧版 `ov5678.ko`、initramfs 以及 softdep 是否仍指向独立模块。
+   新版使用 `ov5675` 模块，不能与独立模块同时绑定 OVTI5678。内建版本无法由 DKMS 覆盖。
+2. **initramfs**：安装或更新后按引导器重建启动镜像。
 3. **debug 符号**：若 `modinfo` 显示模块路径不在 `/lib/modules/*/updates/dkms/`，
    说明被内置/旧模块抢先，需确认 `dkms install --force` 已生效。
 

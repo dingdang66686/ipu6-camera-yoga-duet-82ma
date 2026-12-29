@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # install.sh — 构建/安装 Yoga Duet 82MA 的 IPU6 相机内核模块（bash 版）
 #
-# 本脚本构建并安装 5 个模块到 /updates/dkms（覆盖内核内置/旧版本模块）：
-#   ov5678   gc5035   ipu-bridge   intel_skl_int3472_discrete   intel-ipu6-psys
+# 本脚本构建并安装 6 个模块到 /updates/dkms（覆盖内核内置/旧版本模块）：
+#   ov5675   gc5035   ipu-bridge   intel_skl_int3472_discrete   intel-ipu6-psys intel-ipu6-isys
 #
 # 其中 intel-ipu6-psys 是 PSYS 层（mainline 内核不含，必须由本包提供）。
 #
@@ -18,19 +18,20 @@
 set -euo pipefail
 
 readonly PKG_NAME="yoga-duet-ipu6-cameras"
-readonly PKG_VERSION="0.2.0"
-readonly KVER="$(uname -r)"
+readonly PKG_VERSION="0.2.1"
+readonly KVER="${KVER:-$(uname -r)}"
 readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # DKMS 要求包源码位于 /usr/src/<pkg>-<ver>
 readonly DKMS_SRC="/usr/src/${PKG_NAME}-${PKG_VERSION}"
 
 readonly MODULES=(
-    ov5678
+    ov5675
     gc5035
     ipu-bridge
     intel_skl_int3472_discrete
     intel-ipu6-psys
+    intel-ipu6-isys
 )
 
 require_root() {
@@ -56,11 +57,13 @@ sanitize_sources() {
            -o -name '*.cmd' -o -name 'Module.symvers' -o -name 'modules.order' \) \
         -delete 2>/dev/null || true
     find "${SCRIPT_DIR}/src" -type d -name '.tmp_versions' -exec rm -rf {} + 2>/dev/null || true
-    # 四个由 prepare.sh 生成的驱动源（psys 是 vendored，保留）
-    rm -f "${SCRIPT_DIR}"/src/ov5678/*.c \
+    # 由 prepare.sh 生成的驱动源（psys 是 vendored，保留）
+    rm -f "${SCRIPT_DIR}"/src/ov5675/*.c \
           "${SCRIPT_DIR}"/src/gc5035/*.c \
           "${SCRIPT_DIR}"/src/ipu_bridge/*.c \
-          "${SCRIPT_DIR}"/src/int3472/*.c 2>/dev/null || true
+          "${SCRIPT_DIR}"/src/int3472/*.c \
+          "${SCRIPT_DIR}"/src/isys/*.c \
+          "${SCRIPT_DIR}"/src/isys/*.h 2>/dev/null || true
 }
 
 usage() {
@@ -115,16 +118,16 @@ cmd_install() {
 }
 
 cmd_verify() {
-    echo "==> 校验已安装模块（vermagic 与当前内核是否一致）"
+    echo "==> 校验已安装模块（vermagic 与目标内核 ${KVER} 是否一致）"
     local rc=0
     for m in "${MODULES[@]}"; do
         local path
-        path="$(modinfo -n "$m" 2>/dev/null || true)"
+        path="$(modinfo -k "${KVER}" -n "$m" 2>/dev/null || true)"
         if [[ -z "$path" ]]; then
             printf '  %-32s 缺失\n' "$m"; rc=1; continue
         fi
         local vm
-        vm="$(modinfo -F vermagic "$m" 2>/dev/null | awk '{print $1}')"
+        vm="$(modinfo -k "${KVER}" -F vermagic "$m" 2>/dev/null | awk '{print $1}')"
         if [[ "$vm" == "$KVER" ]]; then
             printf '  %-32s OK   %s\n' "$m" "$path"
         else
@@ -132,8 +135,10 @@ cmd_verify() {
         fi
     done
     echo
-    echo "==> 关键检查：intel-ipu6-psys 是否来自 /updates/dkms"
-    modinfo -n intel-ipu6-psys 2>/dev/null || echo "  (未找到)"
+    echo "==> 关键检查：intel-ipu6-psys / intel-ipu6-isys / ipu-bridge 是否来自 /updates/dkms"
+    for m in intel-ipu6-psys intel-ipu6-isys ipu-bridge intel_skl_int3472_discrete; do
+        printf '  %-32s %s\n' "$m" "$(modinfo -k "${KVER}" -n "$m" 2>/dev/null || echo '(未找到)')"
+    done
     return $rc
 }
 
